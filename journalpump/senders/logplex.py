@@ -4,6 +4,7 @@ from typing import Any
 
 import datetime
 import json
+import requests
 
 
 class LogplexSender(LogSender):
@@ -36,13 +37,27 @@ class LogplexSender(LogSender):
             "Content-Type": "application/logplex-1",
             "Logplex-Msg-Count": str(msg_count),
         }
-        self.session.post(
-            self.logplex_input_url,
-            auth=auth,
-            headers=headers,
-            data=msg_data,
-            timeout=self.request_timeout,
-            verify=False,
-        )
+        try:
+            res = self.session.post(
+                self.logplex_input_url,
+                auth=auth,
+                headers=headers,
+                data=msg_data,
+                timeout=self.request_timeout,
+                verify=False,
+            )
+        except requests.RequestException as ex:
+            self.mark_disconnected(ex)
+            self.log.warning("Error sending %d messages to Logplex: %r", msg_count, ex)
+            self.stats.unexpected_exception(ex=ex, where="sender", tags=self.make_tags({"app": "journalpump"}))
+            self._backoff()
+            return False
+        if res.status_code in (408, 429) or res.status_code >= 500:
+            self.mark_disconnected(f"Logplex returned HTTP status {res.status_code}")
+            self.log.warning("Logplex returned HTTP status %d, retrying %d messages", res.status_code, msg_count)
+            self._backoff()
+            return False
+        if res.status_code >= 400:
+            self.log.error("Logplex returned HTTP status %d for %d messages", res.status_code, msg_count)
         self.mark_sent(messages=messages, cursor=cursor)
         return True
