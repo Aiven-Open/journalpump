@@ -361,3 +361,61 @@ def test_send_messages_uses_timestamp_for_index_name(sender_type: SenderType) ->
 
     assert result is True
     mock_warn.assert_not_called()
+
+
+@pytest.mark.parametrize("sender_type", [SenderType.opensearch, SenderType.elasticsearch])
+@pytest.mark.parametrize("status_code", [408, 429, 503])
+def test_send_messages_retries_failed_bulk_request(sender_type: SenderType, status_code: int) -> None:
+    # pylint:disable=protected-access
+    sender = _make_es_sender(sender_type)
+    messages = [b'{"timestamp": "2025-06-26T14:52:33Z", "MESSAGE": "log line"}']
+    index = f"{sender._config.index_name}-2025-06-26"
+
+    with (
+        mock.patch.object(sender, "_load_indices", return_value=True),
+        mock.patch.object(sender, "_indices", {index}),
+        mock.patch.object(sender._session, "post") as post,
+        mock.patch.object(sender, "_backoff") as backoff,
+        mock.patch.object(sender, "mark_sent") as mark_sent,
+    ):
+        post.return_value.status_code = status_code
+        assert sender.send_messages(messages=messages, cursor="c1") is False
+        mark_sent.assert_not_called()
+        backoff.assert_called_once()
+
+        post.return_value.status_code = 200
+        assert sender.send_messages(messages=messages, cursor="c1") is True
+        mark_sent.assert_called_once_with(messages=messages, cursor="c1")
+        backoff.assert_called_once()
+
+
+@pytest.mark.parametrize("sender_type", [SenderType.opensearch, SenderType.elasticsearch])
+def test_send_messages_drops_rejected_bulk_request(sender_type: SenderType) -> None:
+    # pylint:disable=protected-access
+    sender = _make_es_sender(sender_type)
+    sender.running = True
+    sender.mark_connected()
+    messages = [b'{"timestamp": "2025-06-26T14:52:33Z", "MESSAGE": "log line"}']
+    sender._indices.add(f"{sender._config.index_name}-2025-06-26")
+
+    with (
+        mock.patch.object(sender._session, "post") as post,
+        mock.patch.object(sender, "_backoff") as backoff,
+        mock.patch.object(sender, "mark_sent") as mark_sent,
+        mock.patch.object(sender.log, "error") as log_error,
+    ):
+        post.return_value.status_code = 400
+        assert sender.send_messages(messages=messages, cursor="c1") is True
+        sender.stats.increase.assert_called_once_with(
+            f"journal.{sender_type.value}.dropped_events",
+            inc_value=len(messages),
+            tags=sender.make_tags({"app": "journalpump"}),
+        )
+        mark_sent.assert_not_called()
+        backoff.assert_not_called()
+        log_error.assert_called_once()
+        state = sender.get_state()
+        assert state["sent"]["cursor"] == "c1"
+        assert state["sent"]["count"] == 0
+        assert state["health"]["status"] == "disconnected"
+        assert "HTTP 400" in state["health"]["errors"][0]

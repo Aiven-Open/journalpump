@@ -211,11 +211,29 @@ class _EsOsLogSenderBase(LogSender):
                 buf.seek(0)
                 buf.truncate(0)
 
+                status = res.status_code
+                if not 200 <= status < 300:
+                    error = f"Bulk request failed with HTTP {status}"
+                    if status in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS) or 500 <= status < 600:
+                        self.mark_disconnected(error)
+                        self.log.warning("%s: %s", self.name, error)
+                        self._backoff()
+                        return False
+
+                    self.stats.increase(
+                        f"journal.{self._config.sender_type.value}.dropped_events",
+                        inc_value=len(messages),
+                        tags=self.make_tags({"app": "journalpump"}),
+                    )
+                    self._sent_cursor = cursor
+                    self.mark_disconnected(error)
+                    self.log.error("%s: %s, dropping batch of %d log events", self.name, error, len(messages))
+                    return True
+
                 self.mark_sent(messages=messages, cursor=cursor)
                 self.log.info(
-                    "Sent %d log events successfully: %r, took: %.2fs",
+                    "Sent %d log events successfully, took: %.2fs",
                     len(messages),
-                    res.status_code in self._SUCCESS_HTTP_STATUSES,
                     time.monotonic() - start_time,
                 )
         except Exception as ex:  # pylint: disable=broad-except
