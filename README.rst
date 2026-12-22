@@ -340,9 +340,26 @@ defines the key to match against.
 ``match_value`` (default ``null``)
 
 If you want to match against a single journald field, this configuration key
-defines the value to match against.  Currently only equality is allowed.
-Note this means if you specify ``match_key`` and not ``match_value``, then the reader
-will match all entries that do not contain the ``match_key``.
+defines the value to match against.  See ``match_operation`` for the comparison.
+
+``match_operation`` (default ``eq``)
+
+How ``match_key`` is checked against each entry. Requires ``match_key``. One of:
+
+* ``eq``: the field equals ``match_value``.
+* ``ne``: the field does not equal ``match_value``, or is absent.
+* ``exists``: the field is present. Setting ``match_value`` is an error.
+* ``not_exists``: the field is absent. Setting ``match_value`` is an error.
+
+For ``eq`` and ``ne``, an unset ``match_value`` is compared as ``null``, so it also
+matches a field whose value is ``null``, such as ``MONOTONIC_TIMESTAMP`` and
+``SOURCE_MONOTONIC_TIMESTAMP``, which journalpump sets to ``null``. Use ``exists``
+or ``not_exists`` to check whether a field is present.
+``match_key``, ``match_value`` and ``match_operation`` can also be set at the top
+level to apply to all readers; an entry must then pass both matches. Write
+``match_key`` without leading underscores (``SYSTEMD_UNIT``, not ``_SYSTEMD_UNIT``).
+Values are compared without type conversion, so ``match_value`` must have the
+field's type (most fields are strings, but ``PRIORITY`` may be an integer).
 
 ``journal_path`` (default ``null``)
 

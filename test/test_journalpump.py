@@ -7,13 +7,14 @@ from datetime import datetime, UTC
 from journalpump import senders
 from journalpump.journalpump import (
     _5_MB,
-    check_match,
     CHUNK_SIZE,
     FieldFilter,
     JournalObject,
     JournalObjectHandler,
     JournalPump,
     JournalReader,
+    Match,
+    MatchOperation,
     PumpReader,
     UnitLogLevel,
 )
@@ -434,27 +435,220 @@ def test_journal_reader_message_lazy_check(tmp_path: Path) -> None:
     bad_re.search.assert_not_called()
 
 
-def test_check_match_returns_true_if_match_filter_is_not_active() -> None:
-    assert check_match(entry={"MY_KEY": "my_value"}, match_key=None, match_value=None)
+ENTRY_EQUAL: dict[str, Any] = {"MY_KEY": "my_value"}
+ENTRY_DIFFERENT: dict[str, Any] = {"MY_KEY": "other"}
+ENTRY_WITHOUT_KEY: dict[str, Any] = {"NOT_KEY": "my_value"}
 
 
-def test_check_match_returns_true_if_there_is_a_match() -> None:
-    assert check_match(entry={"MY_KEY": "my_value"}, match_key="MY_KEY", match_value="my_value")
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"match_key": ""},
+        {"match_value": "my_value"},
+        {"match_operation": None},
+        {"match_key": None, "match_operation": None},
+    ],
+)
+def test_match_from_config_without_match_key_is_none(config: dict[str, Any]) -> None:
+    assert Match.from_config(config) is None
 
 
-def test_check_match_returns_true_if_there_is_a_match_on_none() -> None:
-    assert check_match(entry={"MY_KEY": None}, match_key="MY_KEY", match_value=None)
-    assert check_match(entry={"NOT_KEY": "value"}, match_key="MY_KEY", match_value=None)
+def test_match_operation_values() -> None:
+    assert [op.value for op in MatchOperation] == ["eq", "ne", "exists", "not_exists"]
 
 
-def test_check_match_returns_false_if_there_is_no_match() -> None:
-    assert not check_match(entry={"MY_KEY": "not_value"}, match_key="MY_KEY", match_value="my_value")
-    assert not check_match(entry={"NOT_KEY": "my_value"}, match_key="MY_KEY", match_value="my_value")
+@pytest.mark.parametrize(
+    ("operation", "match_value", "entry", "matched"),
+    [
+        ("eq", "my_value", ENTRY_EQUAL, True),
+        ("eq", "my_value", ENTRY_DIFFERENT, False),
+        ("eq", "my_value", ENTRY_WITHOUT_KEY, False),
+        ("eq", None, ENTRY_EQUAL, False),
+        ("eq", None, ENTRY_DIFFERENT, False),
+        ("eq", None, ENTRY_WITHOUT_KEY, True),
+        ("eq", None, {"MY_KEY": None}, True),
+        ("ne", "my_value", ENTRY_EQUAL, False),
+        ("ne", "my_value", ENTRY_DIFFERENT, True),
+        ("ne", "my_value", ENTRY_WITHOUT_KEY, True),
+        ("ne", None, ENTRY_EQUAL, True),
+        ("ne", None, ENTRY_DIFFERENT, True),
+        ("ne", None, ENTRY_WITHOUT_KEY, False),
+        ("exists", None, ENTRY_EQUAL, True),
+        ("exists", None, ENTRY_DIFFERENT, True),
+        ("exists", None, ENTRY_WITHOUT_KEY, False),
+        ("exists", None, {"MY_KEY": None}, True),
+        ("not_exists", None, ENTRY_EQUAL, False),
+        ("not_exists", None, ENTRY_DIFFERENT, False),
+        ("not_exists", None, ENTRY_WITHOUT_KEY, True),
+        ("not_exists", None, {"MY_KEY": None}, False),
+    ],
+)
+def test_match_check(operation: str, match_value: str | None, entry: dict[str, Any], matched: bool) -> None:
+    match = Match(key="MY_KEY", value=match_value, operation=MatchOperation(operation))
+    assert match.check(entry) is matched
 
 
-def test_check_match_returns_false_if_there_is_no_match_on_none() -> None:
-    # This allows match_value=None to test for the lack of a value associated to a key
-    assert not check_match(entry={"MY_KEY": "my_value"}, match_key="MY_KEY", match_value=None)
+@pytest.mark.parametrize("entry", [ENTRY_EQUAL, ENTRY_DIFFERENT, ENTRY_WITHOUT_KEY])
+def test_match_check_default_operation_is_eq(entry: dict[str, Any]) -> None:
+    assert Match(key="MY_KEY", value="my_value").check(entry) is (entry == ENTRY_EQUAL)
+
+
+@pytest.mark.parametrize("entry", [ENTRY_EQUAL, ENTRY_DIFFERENT, ENTRY_WITHOUT_KEY])
+def test_match_check_value_less_operations_are_equivalent(entry: dict[str, Any]) -> None:
+    eq_none = Match(key="MY_KEY", operation=MatchOperation.EQ)
+    ne_none = Match(key="MY_KEY", operation=MatchOperation.NE)
+    exists = Match(key="MY_KEY", operation=MatchOperation.EXISTS)
+    not_exists = Match(key="MY_KEY", operation=MatchOperation.NOT_EXISTS)
+    assert eq_none.check(entry) is not_exists.check(entry)
+    assert ne_none.check(entry) is exists.check(entry)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({"match_key": "MY_KEY"}, Match(key="MY_KEY")),
+        ({"match_key": "MY_KEY", "match_operation": None}, Match(key="MY_KEY")),
+        ({"match_key": "MY_KEY", "match_value": "v", "match_operation": None}, Match(key="MY_KEY", value="v")),
+        ({"match_key": "MY_KEY", "match_value": "v", "match_operation": "eq"}, Match(key="MY_KEY", value="v")),
+        (
+            {"match_key": "MY_KEY", "match_value": "v", "match_operation": "ne"},
+            Match(key="MY_KEY", value="v", operation=MatchOperation.NE),
+        ),
+        (
+            {"match_key": "MY_KEY", "match_operation": "ne"},
+            Match(key="MY_KEY", operation=MatchOperation.NE),
+        ),
+        (
+            {"match_key": "MY_KEY", "match_operation": "exists", "match_value": None},
+            Match(key="MY_KEY", operation=MatchOperation.EXISTS),
+        ),
+        (
+            {"match_key": "MY_KEY", "match_operation": "not_exists"},
+            Match(key="MY_KEY", operation=MatchOperation.NOT_EXISTS),
+        ),
+    ],
+)
+def test_match_from_config(config: dict[str, Any], expected: Match) -> None:
+    assert Match.from_config(config) == expected
+
+
+INVALID_MATCH_CONFIGS = [
+    pytest.param({"match_key": "K", "match_operation": "negate"}, "invalid match_operation", id="unknown-operation"),
+    pytest.param({"match_key": "K", "match_operation": "EQ"}, "invalid match_operation", id="wrong-case"),
+    pytest.param({"match_key": "K", "match_operation": True}, "invalid match_operation", id="bool-operation"),
+    pytest.param({"match_key": "K", "match_operation": 1}, "invalid match_operation", id="int-operation"),
+    pytest.param({"match_key": "K", "match_operation": ["eq"]}, "invalid match_operation", id="list-operation"),
+    pytest.param({"match_operation": "eq"}, "needs match_key", id="eq-without-key"),
+    pytest.param({"match_operation": "exists", "match_key": ""}, "needs match_key", id="exists-empty-key"),
+    pytest.param({"match_operation": "not_exists", "match_value": "v"}, "needs match_key", id="not-exists-without-key"),
+    pytest.param({"match_key": "K", "match_operation": "exists", "match_value": "v"}, "does not take", id="exists-value"),
+    pytest.param(
+        {"match_key": "K", "match_operation": "not_exists", "match_value": "v"}, "does not take", id="not-exists-value"
+    ),
+]
+
+
+@pytest.mark.parametrize(("config", "error"), INVALID_MATCH_CONFIGS)
+def test_match_from_config_rejects_invalid_config(config: dict[str, Any], error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        Match.from_config(config)
+
+
+def test_journal_reader_can_filter_by_ne_match_operation() -> None:
+    journal_reader = JournalReader(
+        name="foo",
+        config={"match_key": "MY_KEY", "match_value": "my_value", "match_operation": "ne"},
+        field_filters={},
+        geoip=None,
+        stats=mock.Mock(),
+        searches=[],
+    )
+    assert not journal_reader.check_match({"MY_KEY": "my_value"})
+    assert journal_reader.check_match({"MY_KEY": "not_value"})
+    assert journal_reader.check_match({})
+
+
+@pytest.mark.parametrize(("config", "error"), INVALID_MATCH_CONFIGS)
+def test_journal_reader_rejects_invalid_match_operation(config: dict[str, Any], error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        JournalReader(name="foo", config=config, field_filters={}, geoip=None, stats=mock.Mock(), searches=[])
+
+
+def _make_pump(tmp_path: Path, config: dict[str, Any]) -> JournalPump:
+    journalpump_path = tmp_path / "journalpump.json"
+    journalpump_path.write_text(json.dumps(config), encoding="utf-8")
+    return JournalPump(journalpump_path)
+
+
+def test_journal_pump_can_filter_by_ne_match_operation(tmp_path: Path) -> None:
+    pump = _make_pump(tmp_path, {"match_key": "MY_KEY", "match_value": "my_value", "match_operation": "ne", "readers": {}})
+
+    assert not pump.check_match({"MY_KEY": "my_value"})
+    assert pump.check_match({"MY_KEY": "not_value"})
+
+
+def test_journal_pump_null_match_operation_is_eq(tmp_path: Path) -> None:
+    pump = _make_pump(tmp_path, {"match_key": "MY_KEY", "match_value": "my_value", "match_operation": None, "readers": {}})
+
+    assert pump.match == Match(key="MY_KEY", value="my_value")
+    assert pump.check_match({"MY_KEY": "my_value"})
+    assert not pump.check_match({"MY_KEY": "not_value"})
+
+
+def test_journal_pump_keeps_its_match_when_a_reload_rejects_it(tmp_path: Path) -> None:
+    config: dict[str, Any] = {"match_key": "MY_KEY", "match_value": "my_value", "match_operation": "ne", "readers": {}}
+    pump = _make_pump(tmp_path, config)
+
+    pump.config = {**config, "match_key": "OTHER_KEY", "match_value": "other", "match_operation": "bogus"}
+    with pytest.raises(ValueError, match="invalid match_operation"):
+        pump.handle_new_config()
+
+    assert pump.match == Match(key="MY_KEY", value="my_value", operation=MatchOperation.NE)
+
+
+def test_journal_pump_replaces_its_match_when_a_reload_changes_it(tmp_path: Path) -> None:
+    config: dict[str, Any] = {"match_key": "MY_KEY", "match_value": "my_value", "match_operation": "ne", "readers": {}}
+    pump = _make_pump(tmp_path, config)
+    assert not pump.check_match({"MY_KEY": "my_value"})
+
+    pump.config = {**config, "match_operation": "eq"}
+    pump.handle_new_config()
+
+    assert pump.match == Match(key="MY_KEY", value="my_value")
+    assert pump.check_match({"MY_KEY": "my_value"})
+    assert not pump.check_match({"MY_KEY": "not_value"})
+
+
+@pytest.mark.parametrize(("config", "error"), INVALID_MATCH_CONFIGS)
+def test_journal_pump_rejects_invalid_top_level_match_on_reload_and_leaves_readers_alone(
+    tmp_path: Path, config: dict[str, Any], error: str
+) -> None:
+    pump = _make_pump(tmp_path, {"readers": {"a": {"senders": {}}, "b": {"senders": {}}}})
+    readers = dict(pump.readers)
+
+    pump.config = {**config, "readers": {"a": {"senders": {}}}}
+    with pytest.raises(ValueError, match=f"Top level: .*{error}"):
+        pump.handle_new_config()
+
+    assert pump.readers == readers
+    assert pump.match is None
+    assert not pump.stale_readers
+
+
+@pytest.mark.parametrize(("config", "error"), INVALID_MATCH_CONFIGS)
+def test_journal_pump_rejects_invalid_reader_match_on_reload_and_leaves_readers_alone(
+    tmp_path: Path, config: dict[str, Any], error: str
+) -> None:
+    pump = _make_pump(tmp_path, {"readers": {"a": {"senders": {}}, "b": {"senders": {}}}})
+    readers = dict(pump.readers)
+
+    pump.config = {"readers": {"a": {"senders": {}}, "b": config}}
+    with pytest.raises(ValueError, match=f"Reader 'b': .*{error}"):
+        pump.handle_new_config()
+
+    assert pump.readers == readers
+    assert not pump.stale_readers
 
 
 def test_journal_reader_can_filter_by_match_key() -> None:
