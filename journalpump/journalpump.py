@@ -12,10 +12,12 @@ from .senders.base import LogSender, MAX_KAFKA_MESSAGE_SIZE, Tagged
 from .types import GeoIPProtocol, LOG_SEVERITY_MAPPING
 from .util import atomic_replace_file, default_json_serialization
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
 from functools import lru_cache, reduce
 from pathlib import Path
 from systemd import journal
-from typing import Any, cast, NamedTuple
+from typing import Any, assert_never, cast, NamedTuple
 
 import copy
 import datetime
@@ -194,6 +196,7 @@ class JournalReader(Tagged):
         self._is_ready = True
         self.threshold_for_metric_emit = self._configure_threshold_for_metric_emit(config)
         self.max_entry_age_secs = self.parse_max_entry_age(config)
+        self.match = Match.from_config(config)
         self.skipped_old_entries = 0
         self.skipped_old_entries_last_send = time.monotonic()
 
@@ -763,17 +766,57 @@ class JournalReader(Tagged):
         return results
 
     def check_match(self, entry: Mapping[str, Any]) -> bool:
-        return check_match(
-            entry=entry,
-            match_key=self.config.get("match_key"),
-            match_value=self.config.get("match_value"),
-        )
+        return self.match is None or self.match.check(entry)
 
 
-def check_match(*, entry: Mapping[str, Any], match_key: str | None, match_value: Any) -> bool:
-    if not match_key:
-        return True
-    return entry.get(match_key) == match_value
+class MatchOperation(StrEnum):
+    EQ = "eq"
+    NE = "ne"
+    EXISTS = "exists"
+    NOT_EXISTS = "not_exists"
+
+    @classmethod
+    def parse(cls, raw: object) -> MatchOperation:
+        if isinstance(raw, str):
+            try:
+                return cls(raw)
+            except ValueError:
+                pass
+        raise ValueError(f"invalid match_operation {raw!r} - must be one of: {', '.join(cls)}")
+
+
+@dataclass(frozen=True, slots=True)
+class Match:
+    key: str
+    value: Any = None
+    operation: MatchOperation = MatchOperation.EQ
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Match | None:
+        key = config.get("match_key")
+        raw_operation = config.get("match_operation")
+        value = config.get("match_value")
+        if raw_operation is None:
+            return cls(key=key, value=value) if key else None
+        operation = MatchOperation.parse(raw_operation)
+        if not key:
+            raise ValueError("match_operation needs match_key")
+        if operation in (MatchOperation.EXISTS, MatchOperation.NOT_EXISTS) and value is not None:
+            raise ValueError(f"match_operation {operation.value!r} does not take a match_value")
+        return cls(key=key, value=value, operation=operation)
+
+    def check(self, entry: Mapping[str, Any]) -> bool:
+        match self.operation:
+            case MatchOperation.EQ:
+                return entry.get(self.key) == self.value
+            case MatchOperation.NE:
+                return entry.get(self.key) != self.value
+            case MatchOperation.EXISTS:
+                return self.key in entry
+            case MatchOperation.NOT_EXISTS:
+                return self.key not in entry
+            case _:
+                assert_never(self.operation)
 
 
 class FieldFilter:
@@ -972,6 +1015,7 @@ class JournalPump(ServiceDaemon, Tagged):
         Tagged.__init__(self)
         self.stats: statsd.StatsClient | None = None
         self.geoip: GeoIPProtocol | None = None
+        self.match: Match | None = None
         self.poller = select.poll()
         self.readers_active_config: Any = None
         self.readers: dict[str, JournalReader] = {}
@@ -1026,6 +1070,7 @@ class JournalPump(ServiceDaemon, Tagged):
         for reader_name, reader_config in self.config.get("readers", {}).items():
             try:
                 JournalReader.parse_max_entry_age(reader_config)
+                Match.from_config(reader_config)
             except ValueError as ex:
                 raise ValueError(f"Reader {reader_name!r}: {ex}") from ex
 
@@ -1124,6 +1169,11 @@ class JournalPump(ServiceDaemon, Tagged):
         # Checked before anything is replaced, so that a rejected config leaves the running setup alone
         self._check_sender_references()
         self._check_reader_settings()
+        # Also a check: parsed now, but only applied once the rest of the reload has succeeded
+        try:
+            new_match = Match.from_config(self.config)
+        except ValueError as ex:
+            raise ValueError(f"Top level: {ex}") from ex
         stats = self.config.get("statsd") or {}
         self.stats = statsd.StatsClient(
             host=stats.get("host"), port=stats.get("port"), tags=stats.get("tags"), prefix=stats.get("prefix", "")
@@ -1144,6 +1194,7 @@ class JournalPump(ServiceDaemon, Tagged):
         self.configure_field_filters()
         self.configure_unit_log_levels()
         self.configure_readers()
+        self.match = new_match
         self.write_running_config()
 
     def shutdown(self) -> None:
@@ -1170,11 +1221,7 @@ class JournalPump(ServiceDaemon, Tagged):
             return {}
 
     def check_match(self, entry: Mapping[str, Any]) -> bool:
-        return check_match(
-            entry=entry,
-            match_key=self.config.get("match_key"),
-            match_value=self.config.get("match_value"),
-        )
+        return self.match is None or self.match.check(entry)
 
     def read_single_message(self, reader: JournalReader) -> SingleMessageReadResult:
         try:
