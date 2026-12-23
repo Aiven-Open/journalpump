@@ -1187,6 +1187,29 @@ class TestJournalObjectHandler(TestCase):
         assert len(self.sender_c.msg_buffer.messages) == 1
         self.reader.inc_line_stats.assert_called_once_with(journal_bytes=len(largest_data), journal_lines=1)
 
+    def test_extra_field_values_stay_with_their_sender(self) -> None:
+        self.sender_b.extra_field_values = {"b": "from_b"}
+        self.sender_c.extra_field_values = {"origin": "c"}
+        self.sender_d.unit_log_levels = None
+        self.sender_d.extra_field_values = {"origin": "d", "only_d": True}
+        sender_e = mock.Mock(field_filter=None, unit_log_levels=None, extra_field_values={}, msg_buffer=MsgBuffer())
+        self.reader.senders["sender_e"] = sender_e
+        jobject = JournalObject(entry=OrderedDict(a=1, b=2, REALTIME_TIMESTAMP=1), cursor="10")
+
+        JournalObjectHandler(jobject, self.reader, self.pump).process()
+
+        common = {"a": 1, "REALTIME_TIMESTAMP": 1, "timestamp": "1970-01-01T00:00:01"}
+        sent = {
+            name: [json.loads(msg) for msg, _ in sender.msg_buffer.messages] for name, sender in self.reader.senders.items()
+        }
+        assert sent == {
+            "sender_a": [{"a": 1}],
+            "sender_b": [{"a": 1, "b": "from_b"}],
+            "sender_c": [{**common, "b": 2, "origin": "c"}],
+            "sender_d": [{**common, "b": 2, "origin": "d", "only_d": True}],
+            "sender_e": [{**common, "b": 2}],
+        }
+
     def test_too_large_data(self) -> None:
         self.pump.make_tags.return_value = "tags"
         too_large = OrderedDict(a=1, b="x" * MAX_KAFKA_MESSAGE_SIZE)

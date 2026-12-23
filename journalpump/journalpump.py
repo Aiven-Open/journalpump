@@ -866,7 +866,7 @@ class JournalObjectHandler:
     def __init__(self, jobject: JournalObject, reader: JournalReader, pump: JournalPump) -> None:
         self.error_reported = False
         self.jobject = jobject
-        self.json_objects: dict[str, bytes] = {}
+        self.json_objects: dict[tuple[str, int | None], bytes] = {}
         self.log = logging.getLogger(self.__class__.__name__)
         self.pump = pump
         self.reader = reader
@@ -924,8 +924,9 @@ class JournalObjectHandler:
         data: dict[str, Any],
     ) -> bytes | dict[str, Any] | None:
         ff_name = "" if field_filter is None else field_filter.name
-        if ff_name in self.json_objects:
-            return self._filter_by_log_level(self.json_objects[ff_name], unit_log_levels)
+        cache_key = (ff_name, id(extra_field_values) if extra_field_values else None)
+        if cache_key in self.json_objects:
+            return self._filter_by_log_level(self.json_objects[cache_key], unit_log_levels)
 
         # Always set a timestamp field that gets turned into an ISO timestamp based on REALTIME_TIMESTAMP if available
         if "REALTIME_TIMESTAMP" in data:
@@ -935,7 +936,7 @@ class JournalObjectHandler:
         data["timestamp"] = timestamp
 
         if extra_field_values:
-            data.update(extra_field_values)
+            data = {**data, **extra_field_values}
 
         if unit_log_levels:
             filtered = self._filter_by_log_level(data, unit_log_levels)
@@ -954,7 +955,7 @@ class JournalObjectHandler:
         if len(json_entry) > MAX_KAFKA_MESSAGE_SIZE:
             json_entry = self._truncate_long_message(json_entry, data.get("timestamp"))
 
-        self.json_objects[ff_name] = json_entry
+        self.json_objects[cache_key] = json_entry
         return json_entry
 
     def _filter_by_log_level(
