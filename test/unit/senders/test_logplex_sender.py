@@ -34,7 +34,8 @@ def test_format_msg_uses_octet_counted_syslog_frame() -> None:
     count, payload = wire.split(b" ", 1)
     assert int(count) == len(payload)
     assert payload.startswith(b"<190>1 ")
-    assert payload.endswith("hola ñ\nnext".encode())
+    # RFC 5424 separates STRUCTURED-DATA ("-") from MSG with a space
+    assert payload.endswith(" token 123 - - hola ñ\nnext".encode())
 
 
 def test_send_messages_posts_valid_frames() -> None:

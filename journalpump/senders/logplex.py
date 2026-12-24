@@ -24,7 +24,7 @@ class LogplexSender(LogSender):
         pid = entry.get("_PID", "localhost")
         timestamp = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S+00:00 ")
         pkt = f"<190>1 {timestamp}{hostname} {self.logplex_token} {pid} {self.msg_id} {self.structured_data}"
-        pkt += entry["MESSAGE"]
+        pkt += " " + entry["MESSAGE"]
         payload = pkt.encode("utf8")
         return str(len(payload)).encode("ascii") + b" " + payload
 
